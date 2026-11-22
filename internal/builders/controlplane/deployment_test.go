@@ -130,6 +130,88 @@ var _ = Describe("Controlplane Deployment", func() {
 		})
 	})
 
+	Describe("etcd compaction interval", func() {
+		etcdDeployment := func() Deployment {
+			return Deployment{DataStore: kamajiv1alpha1.DataStore{Spec: kamajiv1alpha1.DataStoreSpec{
+				Driver:    kamajiv1alpha1.EtcdDriver,
+				Endpoints: kamajiv1alpha1.Endpoints{"etcd-0:2379"},
+			}}}
+		}
+		tcp := func(extra ...string) kamajiv1alpha1.TenantControlPlane {
+			t := kamajiv1alpha1.TenantControlPlane{}
+			t.Spec.NetworkProfile.Port = 6443
+			if len(extra) > 0 {
+				t.Spec.ControlPlane.Deployment.ExtraArgs = &kamajiv1alpha1.ControlPlaneExtraArgs{APIServer: extra}
+			}
+			return t
+		}
+
+		It("defaults to no API server compaction on an etcd DataStore", func() {
+			got := etcdDeployment().buildKubeAPIServerCommand(tcp(), "10.0.0.1", nil)
+			Expect(got).To(ContainElement("--etcd-compaction-interval=0"))
+		})
+
+		It("lets a dedicated etcd DataStore enable API server compaction", func() {
+			got := etcdDeployment().buildKubeAPIServerCommand(tcp("--etcd-compaction-interval=5m"), "10.0.0.1", nil)
+			Expect(got).To(ContainElement("--etcd-compaction-interval=5m"))
+			Expect(got).NotTo(ContainElement("--etcd-compaction-interval=0"))
+		})
+
+		It("replaces a running interval with the shared default and converges", func() {
+			d := etcdDeployment()
+			on := d.buildKubeAPIServerCommand(tcp("--etcd-compaction-interval=5m"), "10.0.0.1", nil)
+			off := d.buildKubeAPIServerCommand(tcp(), "10.0.0.1", on)
+			Expect(off).To(ContainElement("--etcd-compaction-interval=0"))
+			Expect(off).NotTo(ContainElement("--etcd-compaction-interval=5m"))
+			Expect(d.buildKubeAPIServerCommand(tcp(), "10.0.0.1", off)).To(Equal(off))
+		})
+
+		It("round-trips an existing command through dedicated compaction", func() {
+			d := etcdDeployment()
+			base := []string{
+				"--feature-gates=SizeBasedListCostEstimate=false",
+				"--endpoint-reconciler-type=none",
+			}
+			shared := d.buildKubeAPIServerCommand(tcp(base...), "10.0.0.1", nil)
+			Expect(shared).To(ContainElement("--etcd-compaction-interval=0"))
+
+			dedicated := append(append([]string(nil), base...), "--etcd-compaction-interval=5m")
+			on := d.buildKubeAPIServerCommand(tcp(dedicated...), "10.0.0.1", shared)
+			Expect(on).NotTo(ContainElement("--etcd-compaction-interval=0"))
+			Expect(on[len(on)-len(dedicated):]).To(Equal(dedicated))
+			Expect(d.buildKubeAPIServerCommand(tcp(dedicated...), "10.0.0.1", on)).To(Equal(on))
+
+			off := d.buildKubeAPIServerCommand(tcp(base...), "10.0.0.1", on)
+			Expect(off).To(Equal(shared))
+			Expect(d.buildKubeAPIServerCommand(tcp(base...), "10.0.0.1", off)).To(Equal(off))
+		})
+
+		It("preserves issuer priority and clears the running public JWKS URI", func() {
+			d := etcdDeployment()
+			const internal = "https://kubernetes.default.svc.cluster.local"
+			const public = "https://pilot.example"
+			onArgs := []string{
+				"--feature-gates=SizeBasedListCostEstimate=false",
+				"--etcd-compaction-interval=5m",
+				"--service-account-issuer=" + public,
+				"--service-account-issuer=" + internal,
+				"--service-account-jwks-uri=" + public + "/openid/v1/jwks",
+				"--api-audiences=" + internal + "," + public,
+			}
+			on := d.buildKubeAPIServerCommand(tcp(onArgs...), "10.0.0.1", nil)
+			Expect(on[len(on)-len(onArgs):]).To(Equal(onArgs))
+			Expect(d.buildKubeAPIServerCommand(tcp(onArgs...), "10.0.0.1", on)).To(Equal(on))
+			offArgs := append([]string(nil), onArgs...)
+			offArgs[2], offArgs[3] = offArgs[3], offArgs[2]
+			offArgs[4] = "--service-account-jwks-uri="
+			off := d.buildKubeAPIServerCommand(tcp(offArgs...), "10.0.0.1", on)
+			Expect(off[len(off)-len(offArgs):]).To(Equal(offArgs))
+			Expect(off).NotTo(ContainElement(onArgs[4]))
+			Expect(d.buildKubeAPIServerCommand(tcp(offArgs...), "10.0.0.1", off)).To(Equal(off))
+			Expect(d.buildKubeAPIServerCommand(tcp(onArgs...), "10.0.0.1", off)).To(Equal(on))
+		})
+	})
+
 	Describe("mergeAPIServerArgs", func() {
 		var (
 			safeDefaults map[string]string
